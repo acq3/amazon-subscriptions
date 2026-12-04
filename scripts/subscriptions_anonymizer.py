@@ -8,7 +8,7 @@ import importlib.util
 import os
 import re
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from privacy_scan import remove_link_titles, remove_session_ids
 
 from amazon_subscriptions.parse import selectors
@@ -82,12 +82,28 @@ BUNDLE_ID_REGEX = re.compile(r"(deliveryBundleId(?:=|%3D|\"\s*:\s*\"))([A-Za-z0-
 SHIP_ID_REGEX = re.compile(r"(?:shipId(?:=|%3D)|\"shippingIds\"\s*:\s*\"|shipId\"\s*:\s*\")([a-z0-9]{8,16})\b")
 FAKE_SHIP_ID = "testshipid01"
 ACP_TOKEN_REGEX = re.compile(r"\b(?:tok|rid)=([^;\"&]{8,})")
+#: Per-session values and seller SKUs, in a query ("key=value") and in JSON ("\"key\":\"value\""), wherever they are.
+#: Upstream redacts some of these keys in the query of a few URL attributes only.
+TRACKING_VALUE_REGEX = re.compile(
+    r"(?<![\w-])(anti-csrftoken-a2z|sbo|sku|pd_rd_(?:r|w|wg)|pf_rd_r)(=|\"\s*:\s*\")(?!REDACTED\b)[^&;\"'\s<>]+"
+)
+#: The same values in class names, e.g. "pd_rd_w-<value>"
+TRACKING_CLASS_REGEX = re.compile(r"(?<![\w-])(pd_rd_(?:r|w|wg)|pf_rd_r)-(?!REDACTED\b)[\w-]+")
+#: Promotion IDs tie a fake product to a real deal
+PROMOTION_ID_REGEX = re.compile(r"(?:(?<=amzn1\.promotion\.)|(?<=promotionId=))(?![A-Z0-9]*TEST)[A-Z0-9]{10,16}\b")
+#: Links in data attributes, without "data-url": upstream cleans it, and a second pass takes "REDACTED" for a value
+DATA_URL_ATTRIBUTE_REGEX = re.compile(r"data-(?!url$)[\w-]*url", re.IGNORECASE)
 #: Address blocks of delivery pages and the subscription detail sheet, read line by line
 ADDRESS_SELECTORS = [
     "[data-testid='address-content']",
     "[data-testid='delivery-address']",
     ".addressInfo span.a-color-tertiary",
 ]
+
+
+def redact_tracking_values(html: str) -> str:
+    """Redact per-session tracking values. Safe to apply again, also to pages that are already anonymized."""
+    return TRACKING_CLASS_REGEX.sub(r"\1-REDACTED", TRACKING_VALUE_REGEX.sub(r"\1\2REDACTED", html))
 
 
 def _words(text: str) -> list[str]:
@@ -101,6 +117,7 @@ class SubscriptionsAnonymizer(base.Anonymizer):  # type: ignore[name-defined,mis
         self.title_bases: list[tuple[list[str], list[str]]] = []
         self.subscription_ids: dict[str, str] = {}
         self.bundle_ids: dict[str, str] = {}
+        self.promotion_ids: dict[str, str] = {}
 
     def _digest(self, value: str) -> str:
         return hmac.new(self.salt, value.encode("utf-8"), hashlib.sha256).hexdigest().upper()
@@ -176,6 +193,19 @@ class SubscriptionsAnonymizer(base.Anonymizer):  # type: ignore[name-defined,mis
                 self.sensitive.add(ship_id)
         self.sensitive.update(ACP_TOKEN_REGEX.findall(html))
 
+    def redact_page_values(self, html: str) -> str:
+        """Replace promotion IDs and redact tracking values. Safe to apply to pages that are already anonymized."""
+        for promotion_id in PROMOTION_ID_REGEX.findall(html):
+            self.promotion_ids.setdefault(promotion_id, f"A0TESTPROMO{len(self.promotion_ids) + 1:03d}")
+        html = PROMOTION_ID_REGEX.sub(lambda m: self.promotion_ids[m.group(0)], html)
+        return redact_tracking_values(html)
+
+    def _redact_attributes(self, tag: Tag) -> None:
+        # Upstream cleans the query of a few URL attributes only, links also hide in e.g. "data-clipcouponurl"
+        for attr in [attr for attr in tag.attrs if DATA_URL_ATTRIBUTE_REGEX.fullmatch(attr)]:
+            tag[attr] = self.clean_url(str(tag[attr]))
+        super()._redact_attributes(tag)
+
     def collect_address_rules(self, soup: BeautifulSoup) -> None:
         super().collect_address_rules(soup)
         known = {rule["find"] for rule in self.replace}
@@ -190,6 +220,7 @@ class SubscriptionsAnonymizer(base.Anonymizer):  # type: ignore[name-defined,mis
             html = html.replace(original, fake)
         for original, fake in self.bundle_ids.items():
             html = html.replace(original, fake)
+        html = self.redact_page_values(html)
         # Upstream only accepts "%2C" directly before an ASIN, recommendation links also use "%7C" ("|")
         for asin, fake in self.asins.items():
             html = re.sub(r"(?<=%[0-9A-Fa-f]{2})" + asin + r"(?![A-Za-z0-9])", fake, html)
